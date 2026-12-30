@@ -1,0 +1,196 @@
+# FuwaMirror (UxPlay) — Windows prebuilt build
+#
+# GitHub の Windows ランナー上で MSYS2/MinGW64 を使って UxPlay を
+# ビルドし、uxplay.exe と実行に必要な DLL・GStreamer プラグインを
+# まとめた FuwaMirror_Windows_Prebuilt.zip を Artifact として出す。
+#
+# 使い方: このリポジトリに push するか、Actions タブから
+# "Build FuwaMirror for Windows" を手動実行 (workflow_dispatch)。
+# 詳しくは PREBUILT.md を見てね。
+
+name: Build FuwaMirror for Windows
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build UxPlay on Windows (MSYS2 / MINGW64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout this project
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (MINGW64) and install dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          # README.md 手順2のパッケージと同一 (git はソース取得用に追加)。
+          # パッケージ名は UxPlay 公式 README の Windows (MINGW64) 手順で
+          # 確認済み: mingw-w64-x86_64-{gcc,cmake,libplist,gstreamer} 等。
+          # 実行時プラグインとして gst-plugins-good / -bad / gst-libav が
+          # 必要というのも公式 README の "To run uxplay.exe you need..."
+          # の指定どおり。
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-libplist
+            mingw-w64-x86_64-gstreamer
+            mingw-w64-x86_64-gst-plugins-base
+            mingw-w64-x86_64-gst-plugins-good
+            mingw-w64-x86_64-gst-plugins-bad
+            mingw-w64-x86_64-gst-libav
+
+      - name: Clone UxPlay source
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          if [ ! -d third_party/UxPlay/.git ]; then
+            git clone --depth 1 https://github.com/FDH2/UxPlay third_party/UxPlay
+          fi
+          git -C third_party/UxPlay log --oneline -1
+
+      - name: Build UxPlay
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          # NO_X11_DEPS: Windows では X11 依存を切る (既存の
+          #   scripts/build_windows_msys2.sh と同じ指定)
+          # NO_MARCH_NATIVE: 配布用。ビルドマシン専用の最適化を
+          #   入れると他の PC で動かなくなることがあるため
+          #   (UxPlay 公式 README の packaging 向け指定)
+          # UxPlay >= 1.74 は Bonjour SDK 不要 (自前の mDNS 実装に
+          #   なった) ので USE_DNS_SD は付けない。
+          cmake -S third_party/UxPlay -B build-uxplay -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNO_X11_DEPS=ON \
+            -DNO_MARCH_NATIVE=ON
+          cmake --build build-uxplay
+          ls -l build-uxplay/uxplay.exe
+
+      - name: Collect exe, DLLs and GStreamer plugins
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PKG="dist/FuwaMirror"
+          rm -rf dist
+          mkdir -p "$PKG/lib/gstreamer-1.0" "$PKG/libexec/gstreamer-1.0"
+
+          cp build-uxplay/uxplay.exe "$PKG/"
+
+          # --- GStreamer プラグイン (実行時に動的ロードされるので
+          #     ldd だけでは集まらない。DLL を丸ごと同梱する) ---
+          cp /mingw64/lib/gstreamer-1.0/*.dll "$PKG/lib/gstreamer-1.0/"
+          if [ -f /mingw64/libexec/gstreamer-1.0/gst-plugin-scanner.exe ]; then
+            cp /mingw64/libexec/gstreamer-1.0/gst-plugin-scanner.exe \
+               "$PKG/libexec/gstreamer-1.0/"
+          fi
+
+          # --- DLL 依存の収集: exe とプラグイン DLL について ldd を
+          #     たどり、/mingw64/bin 配下の DLL を同梱する。
+          #     変化がなくなるまで繰り返す (依存の依存まで拾う) ---
+          collect_dlls() {
+            local changed=1
+            while [ "$changed" -eq 1 ]; do
+              changed=0
+              local f dll base
+              for f in "$PKG"/*.exe "$PKG"/lib/gstreamer-1.0/*.dll \
+                       "$PKG"/libexec/gstreamer-1.0/*.exe; do
+                [ -e "$f" ] || continue
+                while read -r dll; do
+                  base="$(basename "$dll")"
+                  if [ -f "$dll" ] && [ ! -f "$PKG/$base" ]; then
+                    cp "$dll" "$PKG/$base"
+                    changed=1
+                  fi
+                done < <(ldd "$f" 2>/dev/null | grep -o '/mingw64/bin/[^ ]*\.dll' || true)
+              done
+              # すでに同梱した DLL 自体の依存もたどる
+              for f in "$PKG"/*.dll; do
+                [ -e "$f" ] || continue
+                while read -r dll; do
+                  base="$(basename "$dll")"
+                  if [ -f "$dll" ] && [ ! -f "$PKG/$base" ]; then
+                    cp "$dll" "$PKG/$base"
+                    changed=1
+                  fi
+                done < <(ldd "$f" 2>/dev/null | grep -o '/mingw64/bin/[^ ]*\.dll' || true)
+              done
+            done
+          }
+          collect_dlls
+
+          echo "== package contents (summary) =="
+          ls "$PKG" | head -50
+          echo "exe/dll count: $(find "$PKG" -iname '*.dll' -o -iname '*.exe' | wc -l)"
+          du -sh "$PKG"
+
+      - name: Add launcher, readme and license files
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PKG="dist/FuwaMirror"
+          cp packaging/run_fuwamirror.bat "$PKG/"
+          cp LICENSE-NOTES.md "$PKG/"
+          cp THIRD_PARTY.md "$PKG/"
+          # UxPlay 本体の GPLv3 ライセンス全文を同梱する
+          if [ -f third_party/UxPlay/LICENSE ]; then
+            cp third_party/UxPlay/LICENSE "$PKG/LICENSE-UxPlay-GPLv3.txt"
+          elif [ -f third_party/UxPlay/COPYING ]; then
+            cp third_party/UxPlay/COPYING "$PKG/LICENSE-UxPlay-GPLv3.txt"
+          fi
+          cat > "$PKG/README-PACKAGE.txt" <<'EOF'
+          FuwaMirror (UxPlay) - Windows prebuilt package
+          ==============================================
+
+          Start: double-click run_fuwamirror.bat
+          Then on iPhone: Control Center -> Screen Mirroring -> "FuwaMirror"
+          (PC and iPhone must be on the same Wi-Fi. Allow the Windows
+          Firewall prompt on first run.)
+
+          About this package / GPLv3 notice
+          ---------------------------------
+          The main program uxplay.exe is UxPlay, licensed under GPLv3.
+          Source code: https://github.com/FDH2/UxPlay
+          The exact source version used is recorded in VERSION.txt in
+          this package. The wrapper scripts and documentation of the
+          FuwaMirror project are in the FuwaMirror repository itself.
+          The full GPLv3 text is in LICENSE-UxPlay-GPLv3.txt.
+          GStreamer and its plugins are LGPL-2.1 or later (per plugin);
+          see LICENSE-NOTES.md.
+          EOF
+          git -C third_party/UxPlay log -1 \
+            --format='UxPlay source: commit %H (%cs)%nhttps://github.com/FDH2/UxPlay' \
+            > "$PKG/VERSION.txt"
+          ls -l "$PKG"
+
+      - name: Zip the package
+        shell: pwsh
+        run: |
+          if (Test-Path FuwaMirror_Windows_Prebuilt.zip) {
+            Remove-Item FuwaMirror_Windows_Prebuilt.zip
+          }
+          Compress-Archive -Path dist/FuwaMirror `
+            -DestinationPath FuwaMirror_Windows_Prebuilt.zip
+          Get-Item FuwaMirror_Windows_Prebuilt.zip |
+            Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FuwaMirror_Windows_Prebuilt
+          path: FuwaMirror_Windows_Prebuilt.zip
+          if-no-files-found: error
+          retention-days: 90
